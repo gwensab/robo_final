@@ -1,0 +1,14 @@
+nav_manager:
+  ros__parameters:
+    # Add your measured drop-off MAP X, MAP Y (meters), heading (DEGREES).
+    # The manager reports a configuration error until this parameter is supplied.
+    # goal_position: [1.0, 2.0, 90.0]
+
+    # Replace these starting values with your block and box coordinates relative
+    # to the stationary robot, in the same base frame used by Lab 3 IK.
+    block_position: [0.20, 0.0, 0.015]
+    drop_position: [0.20, 0.0, 0.05]
+    server_timeout: 30.0
+    arm_timeout: 120.0
+    navigation_timeout: 300.0
+    cancel_timeout: 5.0

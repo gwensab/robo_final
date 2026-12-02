@@ -1,0 +1,21 @@
+ik_node:
+  ros__parameters:
+    # XYZ in the existing Lab 3 IK base frame (meters), then roll/pitch (degrees).
+    # This stow passes the supplied solver and limits. Check clearance on the bot.
+    stow_pose: [0.15, 0.0, 0.22, 0.0, -60.0]
+    target_roll: 0.0
+    target_pitch: -90.0
+    hover_offset: 0.08
+    open_pulse: 600
+    close_pulse: 300
+    move_duration: 2.0
+    gripper_duration: 1.0
+    position_tolerance: 20
+    stow_tolerance: 10
+    settle_timeout: 8.0
+    service_timeout: 5.0
+    connection_timeout: 15.0
+
+arm_control:
+  ros__parameters:
+    read_timeout: 4.0

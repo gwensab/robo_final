@@ -1,0 +1,7 @@
+# Release target in the existing IK base frame, in meters.
+geometry_msgs/Point target
+---
+bool success
+string message
+---
+string stage
