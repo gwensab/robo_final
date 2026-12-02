@@ -23,6 +23,9 @@ class State(Enum):
     PLACE = 4
     DONE = 5
     FAILED = 6
+    SEARCH_OBJECT = 7
+    SEARCH_DESINATION = 8
+
 
 
 class NavManager(Node):
