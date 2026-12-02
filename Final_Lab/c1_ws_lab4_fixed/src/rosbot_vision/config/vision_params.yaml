@@ -17,8 +17,10 @@ can_finder:
     sweep_start_deg: -90.0     # 180 degree sweep, positive = left
     sweep_end_deg: 90.0
     sweep_step_deg: 30.0
-    scan_pulses: [685, 39, 214, 500]   # servos 2,3,4,5; IK x=0.15 z=0.25 pitch=-45
+    scan_pulses: [686, 31, 200, 499]   # servos 2,3,4,5; IK x=0.28 z=0.37 pitch=-20 (camera ~20 deg below level)
     # MEASURE on the robot: camera position (arm base frame, joint 1 = 0) and downward tilt at the scan pose.
-    cam_translation: [0.20, 0.0, 0.25]
-    cam_pitch_down_deg: 45.0
+    cam_translation: [0.314, 0.0, 0.4375]   # estimated from the tool tip + camera offset in vision_params above; verify
+    cam_pitch_down_deg: 25.0
     can_half_height: 0.06
+    dest_min_area: 800         # red glove, pixels
+    dest_half_height: 0.0      # add to the depth-read height; 0 = aim at what the camera sees
