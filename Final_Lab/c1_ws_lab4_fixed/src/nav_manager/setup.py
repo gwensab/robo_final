@@ -28,7 +28,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'nav_manager = nav_manager.nav_manager:main'
+            'nav_manager = nav_manager.nav_manager:main',
+            'approach_can = nav_manager.approach_can:main',
         ],
     },
 )

@@ -1,0 +1,175 @@
+"""Drive to the can once the arm sweep has located it.
+
+Listens for the scan result on `can_detection` (tutorial_interfaces/BlockDetection,
+position in the arm base frame). It works out a base_link pose that leaves the can
+`standoff` metres straight ahead of the arm base, converts that pose to the map
+frame using the current map->base_link transform, and sends it to Nav2's
+NavigateToPose action.
+
+The robot must not move between the scan and this conversion, because the can
+position is relative to where the robot stood when it scanned. The goal is
+computed the moment the detection arrives, so just leave the base alone until
+this node has logged the goal.
+
+Parameters of note:
+  dry_run        compute and log the goal (and publish it for RViz) without driving
+  auto_approach  drive as soon as a fresh detection arrives; otherwise call the
+                 `approach_can` service (std_srvs/Trigger) to go
+"""
+import math
+import time
+
+import rclpy
+import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped transforms)
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import QoSDurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
+from tutorial_interfaces.msg import BlockDetection
+
+from nav_manager.approach_geometry import standoff_goal
+
+
+class ApproachCan(Node):
+    def __init__(self):
+        super().__init__('approach_can')
+
+        self.declare_parameter('arm_base_xy', [0.0, 0.0])    # MEASURE: arm base in base_link, m
+        self.declare_parameter('standoff', 0.20)             # arm base -> can on arrival, m
+        self.declare_parameter('min_travel', 0.10)           # closer than this: don't bother driving
+        self.declare_parameter('max_age', 30.0)              # ignore detections older than this, s
+        self.declare_parameter('base_frame', 'base_link')
+        self.declare_parameter('map_frame', 'map')
+        self.declare_parameter('auto_approach', True)
+        self.declare_parameter('dry_run', False)
+
+        self.tfBuffer = Buffer()
+        self.tfListener = TransformListener(self.tfBuffer, self, spin_thread=True)
+        self.navClient = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.goalPub = self.create_publisher(PoseStamped, 'can_approach_goal', 1)
+
+        # transient_local to match can_finder's latched publisher
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(BlockDetection, 'can_detection', self.onDetection, latched)
+        self.create_service(Trigger, 'approach_can', self.onApproach)
+
+        self.pendingGoal = None
+        self.goalHandle = None
+        self.get_logger().info('approach_can ready, waiting for a can_detection')
+
+    def onDetection(self, msg):
+        p = self.get_parameter
+        age = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds / 1e9
+        if age > p('max_age').value:
+            self.get_logger().warn(
+                f'Ignoring can_detection that is {age:.0f} s old (max_age {p("max_age").value:.0f} s)')
+            return
+
+        armX, armY = p('arm_base_xy').value
+        result = standoff_goal(msg.position.x, msg.position.y, armX, armY, p('standoff').value)
+        if result is None:
+            self.get_logger().error('Can is on top of the arm base; ignoring detection')
+            return
+        x, y, yaw, travel = result
+        if travel < p('min_travel').value:
+            self.get_logger().info(
+                f'Can is already in reach ({travel:.2f} m to go); not driving')
+            self.pendingGoal = None
+            return
+
+        goal = PoseStamped()
+        goal.header.frame_id = p('base_frame').value
+        goal.header.stamp = Time().to_msg()  # zero stamp: use the latest transform
+        goal.pose.position.x, goal.pose.position.y = x, y
+        goal.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.orientation.w = math.cos(yaw / 2.0)
+        try:
+            goal = self.tfBuffer.transform(goal, p('map_frame').value,
+                                           timeout=Duration(seconds=1.0))
+        except TransformException as error:
+            self.get_logger().error(
+                f'No {p("map_frame").value}->{p("base_frame").value} transform ({error}). '
+                'Is localization running and is the initial pose set?')
+            return
+
+        self.pendingGoal = goal
+        self.goalPub.publish(goal)
+        mapYaw = 2.0 * math.atan2(goal.pose.orientation.z, goal.pose.orientation.w)
+        self.get_logger().info(
+            f'Can at arm-frame ({msg.position.x:.2f}, {msg.position.y:.2f}); goal in map: '
+            f'x={goal.pose.position.x:.2f} y={goal.pose.position.y:.2f} '
+            f'yaw={math.degrees(mapYaw):.0f} deg ({travel:.2f} m to drive)')
+
+        if p('auto_approach').value:
+            self.sendGoal()
+
+    def onApproach(self, request, response):
+        if self.pendingGoal is None:
+            response.success = False
+            response.message = 'No fresh can goal yet; run the can scan first'
+            return response
+        ok, message = self.sendGoal()
+        response.success, response.message = ok, message
+        return response
+
+    def sendGoal(self):
+        if self.get_parameter('dry_run').value:
+            message = 'dry_run is set: goal computed and published, robot not sent'
+            self.get_logger().info(message)
+            return True, message
+        if not self.navClient.server_is_ready():
+            message = 'navigate_to_pose server not available; is Nav2 running?'
+            self.get_logger().error(message)
+            return False, message
+        if self.goalHandle is not None:
+            self.goalHandle.cancel_goal_async()  # a new detection replaces the old goal
+
+        goal = NavigateToPose.Goal()
+        goal.pose = self.pendingGoal
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        future = self.navClient.send_goal_async(goal, feedback_callback=self.onFeedback)
+        future.add_done_callback(self.onGoalResponse)
+        self.get_logger().info('Sent navigation goal toward the can')
+        return True, 'Navigation goal sent'
+
+    def onFeedback(self, feedback):
+        self.get_logger().info(
+            f'{feedback.feedback.distance_remaining:.2f} m to the can approach pose',
+            throttle_duration_sec=2.0)
+
+    def onGoalResponse(self, future):
+        handle = future.result()
+        if handle is None or not handle.accepted:
+            self.get_logger().error('Navigation goal rejected')
+            return
+        self.goalHandle = handle
+        handle.get_result_async().add_done_callback(self.onResult)
+
+    def onResult(self, future):
+        self.goalHandle = None
+        status = future.result().status
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info('Arrived: can should be within the arm\'s reach. Re-scan before picking.')
+        else:
+            self.get_logger().error(f'Navigation ended with status {status}')
+
+
+def main():
+    rclpy.init()
+    node = ApproachCan()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

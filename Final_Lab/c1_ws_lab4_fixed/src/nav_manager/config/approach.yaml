@@ -1,0 +1,10 @@
+approach_can:
+  ros__parameters:
+    # MEASURE: where the arm's joint-1 axis sits in base_link (x forward, y left), metres.
+    arm_base_xy: [0.0, 0.0]
+    # Park so the can is this far straight ahead of the arm base (matches the pick x in delivery.yaml).
+    standoff: 0.20
+    min_travel: 0.10
+    max_age: 30.0
+    auto_approach: true
+    dry_run: false        # set true to log and show the goal in RViz without driving
