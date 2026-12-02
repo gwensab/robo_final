@@ -53,6 +53,10 @@ class CanFinderNode(Node):
         self.declare_parameter('frames_per_stop', 5)
         self.declare_parameter('min_hits', 3)            # frames that must see the can
         self.declare_parameter('stop_on_first', True)
+        # Re-scan after driving up to the can: it should be nearly dead ahead, so only
+        # look within +/- this many degrees, centre first.
+        self.declare_parameter('rescan_half_width_deg', 30.0)
+        self.declare_parameter('rescan_step_deg', 15.0)
 
         # Arm pose while scanning: pulses for servos 2, 3, 4, 5 (joint 1 is the sweep).
         # Default is IK (x=0.28, z=0.37, pitch=-20): arm raised, camera ~20 deg below level.
@@ -94,10 +98,11 @@ class CanFinderNode(Node):
         self.detPub = self.create_publisher(BlockDetection, 'can_detection', latched)
         self.destPub = self.create_publisher(BlockDetection, 'destination_detection', latched)
         self.create_service(Trigger, 'find_can', self.onFindCan, callback_group=group)
+        self.create_service(Trigger, 'rescan_can', self.onRescanCan, callback_group=group)
         self.create_service(Trigger, 'find_destination', self.onFindDestination,
                             callback_group=group)
         self.get_logger().info(
-            'can_finder ready: call find_can or find_destination to start a sweep')
+            'can_finder ready: call find_can, rescan_can or find_destination')
 
     def onColor(self, msg):
         self.colorImage = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
@@ -172,12 +177,28 @@ class CanFinderNode(Node):
             response, 'can', lambda bgr: find_can(bgr, self.minArea, self.minAspect),
             self.detPub, 'yellow', self.get_parameter('can_half_height').value)
 
+    def rescanAngles(self):
+        p = self.get_parameter
+        half, step = p('rescan_half_width_deg').value, abs(p('rescan_step_deg').value)
+        angles = [0.0]
+        a = step
+        while a <= half + 1e-6:
+            angles += [-a, a]
+            a += step
+        return angles
+
+    def onRescanCan(self, request, response):
+        return self.runSweep(
+            response, 'can', lambda bgr: find_can(bgr, self.minArea, self.minAspect),
+            self.detPub, 'yellow', self.get_parameter('can_half_height').value,
+            angles=self.rescanAngles())
+
     def onFindDestination(self, request, response):
         return self.runSweep(
             response, 'destination', lambda bgr: find_destination(bgr, self.destMinArea),
             self.destPub, 'red', self.get_parameter('dest_half_height').value)
 
-    def runSweep(self, response, label, detector, publisher, color, heightOffset):
+    def runSweep(self, response, label, detector, publisher, color, heightOffset, angles=None):
         p = self.get_parameter
         if self.cameraInfo is None:
             response.success = False
@@ -189,11 +210,12 @@ class CanFinderNode(Node):
         scanPulses = p('scan_pulses').value
         self.get_logger().info(f'Moving arm to scan pose to find the {label}')
         self.moveArm([2, 3, 4, 5], scanPulses, p('scan_move_s').value)
-        self.moveArm([1], [yaw_to_pulse(p('sweep_start_deg').value)], p('scan_move_s').value)
+        angles = angles if angles is not None else self.sweepAngles()
+        self.moveArm([1], [yaw_to_pulse(angles[0])], p('scan_move_s').value)
         time.sleep(p('scan_move_s').value + 0.5)
 
         found = []
-        for yaw in self.sweepAngles():
+        for yaw in angles:
             self.moveArm([1], [yaw_to_pulse(yaw)], p('sweep_move_s').value)
             time.sleep(p('sweep_move_s').value + p('settle_s').value)
             pos = self.lookFor(yaw, detector)

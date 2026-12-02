@@ -30,6 +30,7 @@ setup(
         'console_scripts': [
             'nav_manager = nav_manager.nav_manager:main',
             'approach_can = nav_manager.approach_can:main',
+            'can_mission = nav_manager.can_mission:main',
         ],
     },
 )

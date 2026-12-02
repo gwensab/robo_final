@@ -13,8 +13,9 @@ this node has logged the goal.
 
 Parameters of note:
   dry_run        compute and log the goal (and publish it for RViz) without driving
-  auto_approach  drive as soon as a fresh detection arrives; otherwise call the
-                 `approach_can` service (std_srvs/Trigger) to go
+  auto_approach  drive as soon as a fresh detection arrives (default off); otherwise
+                 call the `approach_can` service (std_srvs/Trigger), which returns
+                 only once the robot has arrived, failed, or timed out
 """
 import math
 import time
@@ -25,9 +26,12 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.task import Future
 from rclpy.time import Time
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -46,8 +50,9 @@ class ApproachCan(Node):
         self.declare_parameter('max_age', 30.0)              # ignore detections older than this, s
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('map_frame', 'map')
-        self.declare_parameter('auto_approach', True)
+        self.declare_parameter('auto_approach', False)
         self.declare_parameter('dry_run', False)
+        self.declare_parameter('navigation_timeout', 180.0)  # service gives up and cancels, s
 
         self.tfBuffer = Buffer()
         self.tfListener = TransformListener(self.tfBuffer, self, spin_thread=True)
@@ -57,11 +62,15 @@ class ApproachCan(Node):
         # transient_local to match can_finder's latched publisher
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(BlockDetection, 'can_detection', self.onDetection, latched)
-        self.create_service(Trigger, 'approach_can', self.onApproach)
+        group = ReentrantCallbackGroup()
+        self.create_subscription(BlockDetection, 'can_detection', self.onDetection, latched,
+                                 callback_group=group)
+        self.create_service(Trigger, 'approach_can', self.onApproach, callback_group=group)
 
         self.pendingGoal = None
+        self.inReach = False
         self.goalHandle = None
+        self.arrival = None
         self.get_logger().info('approach_can ready, waiting for a can_detection')
 
     def onDetection(self, msg):
@@ -72,6 +81,8 @@ class ApproachCan(Node):
                 f'Ignoring can_detection that is {age:.0f} s old (max_age {p("max_age").value:.0f} s)')
             return
 
+        self.pendingGoal = None
+        self.inReach = False
         armX, armY = p('arm_base_xy').value
         result = standoff_goal(msg.position.x, msg.position.y, armX, armY, p('standoff').value)
         if result is None:
@@ -81,7 +92,7 @@ class ApproachCan(Node):
         if travel < p('min_travel').value:
             self.get_logger().info(
                 f'Can is already in reach ({travel:.2f} m to go); not driving')
-            self.pendingGoal = None
+            self.inReach = True
             return
 
         goal = PoseStamped()
@@ -110,12 +121,36 @@ class ApproachCan(Node):
         if p('auto_approach').value:
             self.sendGoal()
 
-    def onApproach(self, request, response):
+    async def onApproach(self, request, response):
+        if self.inReach:
+            self.inReach = False
+            response.success, response.message = True, 'Already within reach of the can'
+            return response
         if self.pendingGoal is None:
             response.success = False
             response.message = 'No fresh can goal yet; run the can scan first'
             return response
         ok, message = self.sendGoal()
+        if not ok or self.get_parameter('dry_run').value:
+            response.success, response.message = ok, message
+            return response
+
+        # Wait here until onResult (or the timeout) completes the arrival future.
+        arrival = self.arrival
+        timeout = float(self.get_parameter('navigation_timeout').value)
+
+        def timed_out():
+            if not arrival.done():
+                if self.goalHandle is not None:
+                    self.goalHandle.cancel_goal_async()
+                arrival.set_result((False, f'Navigation timed out after {timeout:.0f} s'))
+
+        timer = self.create_timer(timeout, timed_out)
+        try:
+            ok, message = await arrival
+        finally:
+            self.destroy_timer(timer)
+        self.pendingGoal = None
         response.success, response.message = ok, message
         return response
 
@@ -134,6 +169,7 @@ class ApproachCan(Node):
         goal = NavigateToPose.Goal()
         goal.pose = self.pendingGoal
         goal.pose.header.stamp = self.get_clock().now().to_msg()
+        self.arrival = Future()
         future = self.navClient.send_goal_async(goal, feedback_callback=self.onFeedback)
         future.add_done_callback(self.onGoalResponse)
         self.get_logger().info('Sent navigation goal toward the can')
@@ -148,6 +184,7 @@ class ApproachCan(Node):
         handle = future.result()
         if handle is None or not handle.accepted:
             self.get_logger().error('Navigation goal rejected')
+            self.finish(False, 'Navigation goal rejected')
             return
         self.goalHandle = handle
         handle.get_result_async().add_done_callback(self.onResult)
@@ -164,8 +201,10 @@ class ApproachCan(Node):
 def main():
     rclpy.init()
     node = ApproachCan()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     finally:
         node.destroy_node()
         rclpy.shutdown()

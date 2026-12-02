@@ -6,5 +6,6 @@ approach_can:
     standoff: 0.20
     min_travel: 0.10
     max_age: 30.0
-    auto_approach: true
+    auto_approach: false  # the mission node calls the approach_can service when it is ready
     dry_run: false        # set true to log and show the goal in RViz without driving
+    navigation_timeout: 180.0
