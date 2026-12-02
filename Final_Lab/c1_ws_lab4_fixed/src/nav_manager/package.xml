@@ -19,6 +19,7 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>rosbot_arm</exec_depend>
+  <exec_depend>rosbot_vision</exec_depend>
   <exec_depend>rosbot_nav</exec_depend>
   <exec_depend>rosbot</exec_depend>
 
