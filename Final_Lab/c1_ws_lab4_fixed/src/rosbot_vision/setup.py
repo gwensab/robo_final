@@ -29,6 +29,7 @@ setup(
     entry_points={
         'console_scripts': [
             'vision_node = rosbot_vision.vision_node:main',
+            'can_finder = rosbot_vision.can_finder_node:main',
         ],
     },
 )

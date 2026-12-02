@@ -11,3 +11,14 @@ vision_node:
     # Measure the blocks and set to half their height (depth reads the top face).
     block_half_height: 0.0
     min_area: 500
+
+can_finder:
+  ros__parameters:
+    sweep_start_deg: -90.0     # 180 degree sweep, positive = left
+    sweep_end_deg: 90.0
+    sweep_step_deg: 30.0
+    scan_pulses: [685, 39, 214, 500]   # servos 2,3,4,5; IK x=0.15 z=0.25 pitch=-45
+    # MEASURE on the robot: camera position (arm base frame, joint 1 = 0) and downward tilt at the scan pose.
+    cam_translation: [0.20, 0.0, 0.25]
+    cam_pitch_down_deg: 45.0
+    can_half_height: 0.06
