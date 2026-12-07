@@ -21,6 +21,10 @@ can_finder:
     # MEASURE on the robot: camera position (arm base frame, joint 1 = 0) and downward tilt at the scan pose.
     cam_translation: [0.314, 0.0, 0.4375]   # estimated from the tool tip + camera offset in vision_params above; verify
     cam_pitch_down_deg: 25.0
+    # Destination sweep while holding the can (gripper level). IK x=0.32 z=0.25 pitch=0.
+    carry_scan_pulses: [391, 43, 691, 500]
+    carry_cam_translation: [0.329, 0.0, 0.325]   # estimate; MEASURE
+    carry_cam_pitch_down_deg: 0.0
     can_half_height: 0.06
-    dest_min_area: 800         # red glove, pixels
+    dest_min_area: 800         # green glove, pixels
     dest_half_height: 0.0      # add to the depth-read height; 0 = aim at what the camera sees

@@ -1,10 +1,10 @@
-"""Sweep the arm left to right and locate the yellow can or the red destination.
+"""Sweep the arm left to right and locate the yellow can or the green destination.
 
 Call the `find_can` or `find_destination` service (std_srvs/Trigger). The node
 moves the arm to its scan pose, turns joint 1 through the sweep angles, looks
 for the target at each stop, and on success publishes a
 tutorial_interfaces/BlockDetection on `can_detection` (color 'yellow') or
-`destination_detection` (color 'red'), position in the arm base frame, metres:
+`destination_detection` (color 'green'), position in the arm base frame, metres:
 x forward, y left, z up. The arm is left at the angle where the target was seen.
 
 Needs ros_robot_controller and arm_control (from rosbot_arm) running, because
@@ -63,6 +63,12 @@ class CanFinderNode(Node):
         # Check clearance on the real arm.
         self.declare_parameter('scan_pulses', [481, 286, 275, 500])
         self.declare_parameter('scan_move_s', 2.5)
+
+        # Destination sweep happens while holding the can, so the gripper must stay level.
+        # IK x=0.32, z=0.25, pitch=0. MEASURE the camera position at this pose.
+        self.declare_parameter('carry_scan_pulses', [391, 43, 691, 500])
+        self.declare_parameter('carry_cam_translation', [0.329, 0.0, 0.325])
+        self.declare_parameter('carry_cam_pitch_down_deg', 0.0)
 
         # Camera pose at that scan pose, in the arm base frame with joint 1 at 0.
         # MEASURE / TUNE: translation in metres, tilt below horizontal in degrees.
@@ -131,14 +137,14 @@ class CanFinderNode(Node):
             angles.append(end)
         return angles
 
-    def lookFor(self, yawDeg, detector):
+    def lookFor(self, yawDeg, detector, prefix=''):
         """Average the target's arm-frame position over several frames at one stop.
 
         detector(bgr) -> (cx, cy, w, h, area) or None."""
         p = self.get_parameter
         wanted = p('frames_per_stop').value
-        translation = p('cam_translation').value
-        pitchDown = p('cam_pitch_down_deg').value
+        translation = p(prefix + 'cam_translation').value
+        pitchDown = p(prefix + 'cam_pitch_down_deg').value
         hits = []
         deadline = time.monotonic() + 4.0
         last = None
@@ -196,9 +202,11 @@ class CanFinderNode(Node):
     def onFindDestination(self, request, response):
         return self.runSweep(
             response, 'destination', lambda bgr: find_destination(bgr, self.destMinArea),
-            self.destPub, 'red', self.get_parameter('dest_half_height').value)
+            self.destPub, 'green', self.get_parameter('dest_half_height').value,
+            prefix='carry_')
 
-    def runSweep(self, response, label, detector, publisher, color, heightOffset, angles=None):
+    def runSweep(self, response, label, detector, publisher, color, heightOffset, angles=None,
+                 prefix=''):
         p = self.get_parameter
         if self.cameraInfo is None:
             response.success = False
@@ -207,7 +215,7 @@ class CanFinderNode(Node):
         if self.armPub.get_subscription_count() == 0:
             self.get_logger().warn('Nothing is subscribed to forward_topic; is arm_control running?')
 
-        scanPulses = p('scan_pulses').value
+        scanPulses = p(prefix + 'scan_pulses').value
         self.get_logger().info(f'Moving arm to scan pose to find the {label}')
         self.moveArm([2, 3, 4, 5], scanPulses, p('scan_move_s').value)
         angles = angles if angles is not None else self.sweepAngles()
@@ -218,7 +226,7 @@ class CanFinderNode(Node):
         for yaw in angles:
             self.moveArm([1], [yaw_to_pulse(yaw)], p('sweep_move_s').value)
             time.sleep(p('sweep_move_s').value + p('settle_s').value)
-            pos = self.lookFor(yaw, detector)
+            pos = self.lookFor(yaw, detector, prefix)
             self.get_logger().info(
                 f'yaw {yaw:6.1f} deg: ' + (f'no {label}' if pos is None else
                                            f'{label} at x={pos[0]:.3f} y={pos[1]:.3f} z={pos[2]:.3f}'))

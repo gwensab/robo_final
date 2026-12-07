@@ -1,7 +1,7 @@
 """Run the can detector over a folder of photos and save debug overlays.
 
     python tools/tune_can.py test/reference_images         # yellow can
-    python tools/tune_can.py <folder> dest                 # red glove
+    python tools/tune_can.py <folder> dest                 # green glove
 
 For each image this writes <name>_debug.png next to a printout of the detection.
 The overlay is the original with the mask tinted green and the detection boxed.

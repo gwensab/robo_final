@@ -63,6 +63,11 @@ class IKNode(Node):
         self.declare_parameter('target_pitch', -90.0)
         self.declare_parameter('target_roll', 0.0)
         self.declare_parameter('hover_offset', 0.08)
+        # > 0: work from the side with a level gripper (pick slides in; place is a handover).
+        # 0: from above.
+        self.declare_parameter('side_approach', 0.0)
+        self.declare_parameter('handover_wait', 3.0)  # hold still before letting go, s
+        self.declare_parameter('release_wait', 1.5)   # time to take the can away, s
         self.declare_parameter('move_duration', 2.0)
         self.declare_parameter('gripper_duration', 1.0)
         self.declare_parameter('settle_timeout', 8.0)
@@ -239,17 +244,49 @@ class IKNode(Node):
             if not 0 <= self.get_parameter(name).value <= 650:
                 raise ValueError(f'{name} must be between 0 and 650')
 
+        for name in ('handover_wait', 'release_wait'):
+            value = self.get_parameter(name).value
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f'{name} must be zero or more')
+
         roll = float(self.get_parameter('target_roll').value)
         pitch = float(self.get_parameter('target_pitch').value)
         offset = self.get_parameter('hover_offset').value
+        back = float(self.get_parameter('side_approach').value)
+        handover = action_type is Place and back > 0
         # Solve every endpoint before starting the sequence.
-        hover = self.arm_move([target.x, target.y, target.z + offset, roll, pitch])
+        hover = None if handover else self.arm_move(
+            [target.x, target.y, target.z + offset, roll, pitch])
         contact = self.arm_move([target.x, target.y, target.z, roll, pitch])
         stow = self.arm_move(self.get_parameter('stow_pose').value)
         duration = float(self.get_parameter('gripper_duration').value)
         open_gripper = Gripper(pulse=self.get_parameter('open_pulse').value, duration=duration)
         close_gripper = Gripper(pulse=self.get_parameter('close_pulse').value, duration=duration)
-        commands = [('approach', hover), ('target', contact)]
+        if handover:
+            commands = [
+                ('target', contact),
+                ('hold', float(self.get_parameter('handover_wait').value)),
+                ('release', open_gripper),
+                ('let_go', float(self.get_parameter('release_wait').value))]
+            # Back straight out if the arm can; near the inner limit, go to stow instead.
+            reach = math.hypot(target.x, target.y)
+            if reach > back:
+                scale = (reach - back) / reach
+                try:
+                    commands.append(('retract', self.arm_move(
+                        [target.x * scale, target.y * scale, target.z, roll, pitch])))
+                except ValueError:
+                    self.get_logger().info('No room to retract; going straight to stow')
+            return commands + [('stow', stow)]
+        approach = hover
+        if action_type is Pick and back > 0:
+            reach = math.hypot(target.x, target.y)
+            if reach <= back:
+                raise ValueError('Target is closer than side_approach')
+            scale = (reach - back) / reach
+            approach = self.arm_move(
+                [target.x * scale, target.y * scale, target.z, roll, pitch])
+        commands = [('approach', approach), ('target', contact)]
         if action_type is Pick:
             commands.insert(0, ('open', open_gripper))
             commands.append(('grasp', close_gripper))
@@ -323,6 +360,9 @@ class IKNode(Node):
 
     async def run_arm_command(self, stage, command, goal_handle):
         self.check_cancel(goal_handle)
+        if isinstance(command, float):  # a timed wait, arm held still
+            await self.wait_motion_time(command, goal_handle)
+            return
         is_pose = isinstance(command, ForwardPos)
         publisher = self.forwardPosPublisher if is_pose else self.gripper_pub
         if not publisher.get_subscription_count():

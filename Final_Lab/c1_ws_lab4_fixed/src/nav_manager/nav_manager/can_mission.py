@@ -1,20 +1,22 @@
-"""Run the can-delivery sequence up to locating the destination.
+"""Run the can delivery: find the can, pick it up, and hand it to the green glove.
 
-    1. SCAN        full 180 degree sweep for the yellow can        (can_finder: find_can)
-    2. APPROACH    drive to a pose with the can in reach           (approach_can)
-    3. RESCAN      narrow sweep ahead for a refined can position   (can_finder: rescan_can)
-    4. PICK        grasp it at the refined position                (rosbot_arm: pick action)
-    5. FIND_DEST   sweep for the red destination while holding it  (can_finder: find_destination)
+    1. SCAN        180 degree sweep for the yellow can              (can_finder: find_can)
+    2. PICK        drive into reach, then grasp it from the side    (close_in, pick action)
+    3. FIND_DEST   sweep for the green glove while holding it   (can_finder: find_destination)
+    4. HANDOVER    drive to the glove and offer the can            (close_in_dest, place action)
 
-The destination position is published by can_finder on `destination_detection`
-and logged here. Driving to it and releasing the can are the next steps.
+Place the can about 0.8-1.0 m from the robot's start, roughly ahead of it.
+
+At the glove the arm holds still for ik_node's `handover_wait`, then opens.
 
 Start with the `start_mission` service (std_srvs/Trigger), or set auto_start.
-`stop_after` ends the run early ('scan', 'approach', 'rescan', 'pick') so each
+`stop_after` ends the run early ('scan', 'pick',
+'find_dest') so each
 stage can be tested on its own.
 
 Run approach_can with auto_approach:=false; this node tells it when to drive.
 """
+import math
 import threading
 import time
 
@@ -26,14 +28,25 @@ from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from std_srvs.srv import Trigger
-from tutorial_interfaces.action import Pick
-from tutorial_interfaces.msg import BlockDetection
+from tutorial_interfaces.action import Pick, Place
+from tutorial_interfaces.msg import BlockDetection, ForwardPos
 
-STAGES = ('scan', 'approach', 'rescan', 'pick', 'find_dest')
+from nav_manager.approach_geometry import handover_point
+
+STAGES = ('scan', 'pick', 'find_dest')
 
 
 class MissionError(Exception):
     pass
+
+
+def relative(msg):
+    """Describe a detection relative to the robot (arm base frame: x ahead, y left)."""
+    x, y = msg.position.x, msg.position.y
+    bearing = math.degrees(math.atan2(y, x))
+    side = 'left' if bearing >= 0 else 'right'
+    return (f'{math.hypot(x, y):.2f} m away, {abs(bearing):.0f} deg to the {side} of straight '
+            f'ahead (x={x:.2f} ahead, y={y:.2f} [+ is left], z={msg.position.z:.2f})')
 
 
 class CanMission(Node):
@@ -41,30 +54,44 @@ class CanMission(Node):
         super().__init__('can_mission')
 
         self.declare_parameter('auto_start', False)
-        self.declare_parameter('stop_after', '')        # '', 'scan', 'approach', 'rescan' or 'pick'
+        self.declare_parameter('stop_after', '')        # '', 'scan', 'pick' or 'find_dest'
         self.declare_parameter('scan_attempts', 2)      # tries per scan before giving up
         self.declare_parameter('scan_timeout', 90.0)    # one scan service call, s
         self.declare_parameter('approach_timeout', 240.0)
         self.declare_parameter('pick_timeout', 120.0)
+        self.declare_parameter('handover_gap', 0.05)    # gripper stops this short of the glove
+        # Distances and heights (arm frame, m) a level gripper can reach.
+        self.declare_parameter('handover_reach', [0.31, 0.37])
+        self.declare_parameter('handover_height', [0.12, 0.32])
         self.declare_parameter('settle_after_scan_s', 1.0)  # let approach_can compute its goal
-        # Added to the scanned z before picking. The scan reports z as the middle of the
-        # can plus can_half_height; adjust here if the gripper is closing too high or low.
-        self.declare_parameter('pick_z_offset', 0.0)
+        # Height of the side grasp in the arm base frame: near the top of the can. Fixed,
+        # because a level grasp only reaches a narrow band and the can stands on the floor.
+        self.declare_parameter('grasp_z', 0.11)
 
         group = ReentrantCallbackGroup()
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
         self.canMsg = None
         self.destMsg = None
+        self.reachMsg = None
+        self.destReachMsg = None
         self.create_subscription(BlockDetection, 'can_detection', self.onCan, latched,
                                  callback_group=group)
         self.create_subscription(BlockDetection, 'destination_detection', self.onDest, latched,
                                  callback_group=group)
 
+        self.create_subscription(BlockDetection, 'can_in_reach', self.onReach, latched,
+                                 callback_group=group)
+
+        self.create_subscription(BlockDetection, 'dest_in_reach', self.onDestReach, latched,
+                                 callback_group=group)
+        self.armPub = self.create_publisher(ForwardPos, 'forward_topic', 10)
+
         self.findCan = self.create_client(Trigger, 'find_can', callback_group=group)
-        self.rescanCan = self.create_client(Trigger, 'rescan_can', callback_group=group)
         self.findDest = self.create_client(Trigger, 'find_destination', callback_group=group)
-        self.approach = self.create_client(Trigger, 'approach_can', callback_group=group)
+        self.closeIn = self.create_client(Trigger, 'close_in', callback_group=group)
+        self.closeInDest = self.create_client(Trigger, 'close_in_dest', callback_group=group)
+        self.placeClient = ActionClient(self, Place, 'place', callback_group=group)
         self.pickClient = ActionClient(self, Pick, 'pick', callback_group=group)
 
         self.create_service(Trigger, 'start_mission', self.onStart, callback_group=group)
@@ -75,6 +102,12 @@ class CanMission(Node):
 
     def onCan(self, msg):
         self.canMsg = msg
+
+    def onReach(self, msg):
+        self.reachMsg = msg
+
+    def onDestReach(self, msg):
+        self.destReachMsg = msg
 
     def onDest(self, msg):
         self.destMsg = msg
@@ -112,14 +145,14 @@ class CanMission(Node):
         self.get_logger().info(f'{what}: {result.message}')
         return result
 
-    def scan(self, client, label, store):
+    def scan(self, client, label, store, timeout='scan_timeout', attempts=None):
         """Call a scan service and return the fresh detection it published."""
         p = self.get_parameter
         last = None
-        for attempt in range(1, p('scan_attempts').value + 1):
+        for attempt in range(1, (attempts or p('scan_attempts').value) + 1):
             started = self.get_clock().now()
             try:
-                self.call(client, f'{label} (try {attempt})', p('scan_timeout').value)
+                self.call(client, f'{label} (try {attempt})', p(timeout).value)
             except MissionError as error:
                 last = error
                 continue
@@ -154,62 +187,82 @@ class CanMission(Node):
         if stop and stop not in STAGES:
             raise MissionError(f'stop_after must be one of {STAGES} or empty')
 
-        self.get_logger().info('1/5 scanning for the can')
+        self.get_logger().info('1/4 scanning for the can')
         can = self.scan(self.findCan, 'find_can', lambda: self.canMsg)
-        self.get_logger().info(
-            f'Can seen at ({can.position.x:.2f}, {can.position.y:.2f}, {can.position.z:.2f})')
+        self.get_logger().info(f'CAN FOUND: {relative(can)}')
         if self.stopHere('scan'):
             return
 
-        self.get_logger().info('2/5 driving to the can')
+        self.get_logger().info('2/4 driving to the can and picking it up')
         time.sleep(p('settle_after_scan_s').value)
-        self.call(self.approach, 'approach_can', p('approach_timeout').value)
-        if self.stopHere('approach'):
-            return
-
-        self.get_logger().info('3/5 re-scanning the can from close up')
-        can = self.scan(self.rescanCan, 'rescan_can', lambda: self.canMsg)
-        self.get_logger().info(
-            f'Refined can position ({can.position.x:.3f}, {can.position.y:.3f}, '
-            f'{can.position.z:.3f})')
-        if self.stopHere('rescan'):
-            return
-
-        self.get_logger().info('4/5 picking up the can')
+        can = self.scan(self.closeIn, 'close_in', lambda: self.reachMsg,
+                        timeout='approach_timeout', attempts=1)
         self.pick(can)
         if self.stopHere('pick'):
             return
 
-        self.get_logger().info('5/5 looking for the destination')
+        self.get_logger().info('3/4 looking for the destination')
         dest = self.scan(self.findDest, 'find_destination', lambda: self.destMsg)
         self.get_logger().info(
-            f'DESTINATION FOUND at arm-frame ({dest.position.x:.2f}, {dest.position.y:.2f}, '
-            f'{dest.position.z:.2f}). Next: drive there and place the can.')
+            f'DESTINATION FOUND: {relative(dest)}')
+        if self.stopHere('find_dest'):
+            return
+
+        self.get_logger().info('4/4 taking the can to the glove')
+        self.centreArm()
+        glove = self.scan(self.closeInDest, 'close_in_dest', lambda: self.destReachMsg,
+                          timeout='approach_timeout', attempts=1)
+        self.handover(glove)
+        self.get_logger().info('DELIVERY COMPLETE')
+
+    def centreArm(self):
+        """The sweep leaves the arm turned toward the glove; face forward to drive."""
+        self.armPub.publish(ForwardPos(ids=[1], pulses=[500], duration=1.5))
+        time.sleep(2.0)
+
+    def handover(self, glove):
+        p = self.get_parameter
+        point = handover_point(
+            glove.position.x, glove.position.y, glove.position.z, p('handover_gap').value,
+            p('handover_reach').value, p('handover_height').value)
+        if point is None:
+            raise MissionError('Glove is too close to offer the can safely; still holding it')
+        if abs(point[2] - glove.position.z) > 0.01:
+            self.get_logger().warn(
+                f'Glove height {glove.position.z:.2f} m is out of reach; using {point[2]:.2f} m')
+        goal = Place.Goal()
+        goal.target.x, goal.target.y, goal.target.z = (float(v) for v in point)
+        self.runArm(self.placeClient, goal, 'place')
 
     def pick(self, can):
         p = self.get_parameter
-        if not self.pickClient.wait_for_server(timeout_sec=5.0):
-            raise MissionError('pick action server not available; is ik_node running?')
         goal = Pick.Goal()
         goal.target.x = can.position.x
         goal.target.y = can.position.y
-        goal.target.z = can.position.z + float(p('pick_z_offset').value)
+        goal.target.z = float(p('grasp_z').value)
+
+        self.runArm(self.pickClient, goal, 'pick')
+
+    def runArm(self, client, goal, name):
+        if not client.wait_for_server(timeout_sec=5.0):
+            raise MissionError(f'{name} action server not available; is ik_node running?')
 
         def feedback(msg):
-            self.get_logger().info(f'pick: {msg.feedback.stage}', throttle_duration_sec=1.0)
+            self.get_logger().info(f'{name}: {msg.feedback.stage}')
 
-        handle = self.waitFor(self.pickClient.send_goal_async(goal, feedback_callback=feedback),
-                              10.0, 'pick goal send')
+        handle = self.waitFor(client.send_goal_async(goal, feedback_callback=feedback),
+                              10.0, f'{name} goal send')
         if not handle.accepted:
-            raise MissionError('pick goal rejected')
+            raise MissionError(f'{name} goal rejected')
         try:
-            result = self.waitFor(handle.get_result_async(), p('pick_timeout').value, 'pick')
+            result = self.waitFor(handle.get_result_async(),
+                                  self.get_parameter('pick_timeout').value, name)
         except MissionError:
             handle.cancel_goal_async()
             raise
         if not result.result.success:
-            raise MissionError(f'pick failed: {result.result.message}')
-        self.get_logger().info('pick succeeded')
+            raise MissionError(f'{name} failed: {result.result.message}')
+        self.get_logger().info(f'{name} succeeded')
 
 
 def main():

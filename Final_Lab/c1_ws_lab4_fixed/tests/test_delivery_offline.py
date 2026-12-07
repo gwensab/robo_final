@@ -280,6 +280,26 @@ class DeliveryTest(unittest.TestCase):
         self.arm.inversePosCallback(ros.InversePos(x=.3, z=.2, pitch=-45., duration=1.))
         self.assertEqual(len(self.arm_commands()), 1)
 
+    def test_side_handover_waits_before_releasing(self):
+        self.arm.params.update(side_approach=.05, target_pitch=0.,
+                               stow_pose=[.32, 0., .22, 0., 0.])
+        for x, z, retracts in ((.36, .22, True), (.31, .12, True), (.31, .32, False),
+                               (.37, .12, True), (.37, .32, True), (.33, .22, False)):
+            stages = [stage for stage, _ in
+                      self.arm.arm_commands(ros.Point(x=x, y=0., z=z), ik_module.Place)]
+            expected = ['target', 'hold', 'release', 'let_go']
+            self.assertEqual(stages, expected + (['retract'] if retracts else []) + ['stow'])
+        client = ros.ActionClient(None, ros.Place, 'place')
+        started = self.world.now
+        future = client.send_goal_async(ros.Place.Goal(target=ros.Point(x=.36, y=0., z=.22)))
+        self.world.run_until(future.done)
+        self.world.run_until(future.result().completed.done)
+        self.assertEqual(future.result().completed.result().status, 4)
+        opened = [stamp for stamp, topic, _ in self.world.published if topic == 'gripper_topic']
+        self.assertEqual(len(opened), 1)
+        # 2 s move to the glove, then the 3 s hold
+        self.assertGreaterEqual(opened[0] - started, 5.0)
+
     def test_arm_limit_and_bad_message_handling(self):
         self.controller.forwardPose(ros.ForwardPos(ids=[2], pulses=[1000], duration=1.))
         msg = self.world.published[-1][2]

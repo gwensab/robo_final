@@ -1,10 +1,13 @@
 ik_node:
   ros__parameters:
     # XYZ in the existing Lab 3 IK base frame (meters), then roll/pitch (degrees).
-    # This stow passes the supplied solver and limits. Check clearance on the bot.
-    stow_pose: [0.15, 0.0, 0.22, 0.0, -60.0]
+    # Level gripper (pitch 0) for grasp, lift and carry, so the can stays upright.
+    stow_pose: [0.32, 0.0, 0.22, 0.0, 0.0]
     target_roll: 0.0
-    target_pitch: -90.0
+    target_pitch: 0.0
+    side_approach: 0.05
+    handover_wait: 3.0   # arm holds still at the glove before opening, s
+    release_wait: 1.5    # then waits for the can to be taken before moving, s
     hover_offset: 0.08
     open_pulse: 600
     close_pulse: 300

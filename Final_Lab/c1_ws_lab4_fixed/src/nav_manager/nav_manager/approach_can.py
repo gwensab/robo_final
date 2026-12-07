@@ -2,9 +2,17 @@
 
 Listens for the scan result on `can_detection` (tutorial_interfaces/BlockDetection,
 position in the arm base frame). It works out a base_link pose that leaves the can
-`standoff` metres straight ahead of the arm base, converts that pose to the map
+`standoff` metres straight ahead of the arm base (far enough for the camera to
+re-scan it), converts that pose to the map
 frame using the current map->base_link transform, and sends it to Nav2's
 NavigateToPose action.
+
+The can is also remembered in the map frame. The `close_in` service then drives
+the last leg to `grasp_standoff`, and publishes where the can is relative to the
+arm on `can_in_reach`.
+
+The glove on `destination_detection` is remembered the same way, and
+`close_in_dest` drives to `dest_standoff` from it and publishes `dest_in_reach`.
 
 The robot must not move between the scan and this conversion, because the can
 position is relative to where the robot stood when it scanned. The goal is
@@ -23,7 +31,7 @@ import time
 import rclpy
 import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped transforms)
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PointStamped, PoseStamped
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -45,8 +53,10 @@ class ApproachCan(Node):
         super().__init__('approach_can')
 
         self.declare_parameter('arm_base_xy', [0.0, 0.0])    # MEASURE: arm base in base_link, m
-        self.declare_parameter('standoff', 0.20)             # arm base -> can on arrival, m
-        self.declare_parameter('min_travel', 0.10)           # closer than this: don't bother driving
+        self.declare_parameter('standoff', 0.75)             # arm base -> can for the re-scan, m
+        self.declare_parameter('grasp_standoff', 0.32)       # arm base -> can for the pick, m
+        self.declare_parameter('dest_standoff', 0.41)        # arm base -> glove for the handover, m
+        self.declare_parameter('min_travel', 0.03)           # closer than this: don't bother driving
         self.declare_parameter('max_age', 30.0)              # ignore detections older than this, s
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('map_frame', 'map')
@@ -62,29 +72,86 @@ class ApproachCan(Node):
         # transient_local to match can_finder's latched publisher
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
+        self.reachPub = self.create_publisher(BlockDetection, 'can_in_reach', latched)
+        self.destReachPub = self.create_publisher(BlockDetection, 'dest_in_reach', latched)
         group = ReentrantCallbackGroup()
+        self.create_subscription(BlockDetection, 'destination_detection', self.onDestination,
+                                 latched, callback_group=group)
         self.create_subscription(BlockDetection, 'can_detection', self.onDetection, latched,
                                  callback_group=group)
         self.create_service(Trigger, 'approach_can', self.onApproach, callback_group=group)
+        self.create_service(Trigger, 'close_in', self.onCloseIn, callback_group=group)
+        self.create_service(Trigger, 'close_in_dest', self.onCloseInDest,
+                            callback_group=group)
 
         self.pendingGoal = None
         self.inReach = False
         self.goalHandle = None
         self.arrival = None
+        self.canMap = None
+        self.destMap = None
+        self.destHeight = 0.0
         self.get_logger().info('approach_can ready, waiting for a can_detection')
+
+    def isStale(self, msg):
+        age = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds / 1e9
+        limit = self.get_parameter('max_age').value
+        if age > limit:
+            self.get_logger().warn(
+                f'Ignoring a detection that is {age:.0f} s old (max_age {limit:.0f} s)')
+        return age > limit
+
+    def toMap(self, msg):
+        """The detection's position as a point in the map frame, or None."""
+        p = self.get_parameter
+        armX, armY = p('arm_base_xy').value
+        point = PointStamped()
+        point.header.frame_id = p('base_frame').value
+        point.header.stamp = Time().to_msg()
+        point.point.x, point.point.y = msg.position.x + armX, msg.position.y + armY
+        try:
+            return self.tfBuffer.transform(point, p('map_frame').value,
+                                           timeout=Duration(seconds=1.0))
+        except TransformException as error:
+            self.get_logger().error(f'Cannot place the detection in the map: {error}')
+            return None
+
+    def onDestination(self, msg):
+        if self.isStale(msg):
+            return
+        self.destMap = self.toMap(msg)
+        self.destHeight = msg.position.z
 
     def onDetection(self, msg):
         p = self.get_parameter
-        age = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds / 1e9
-        if age > p('max_age').value:
-            self.get_logger().warn(
-                f'Ignoring can_detection that is {age:.0f} s old (max_age {p("max_age").value:.0f} s)')
+        if self.isStale(msg):
             return
+        self.canMap = self.toMap(msg)
+        self.makeGoal(msg.position.x, msg.position.y, p('standoff').value)
+        if self.pendingGoal is not None and p('auto_approach').value:
+            self.sendGoal()
 
+    def fromArm(self, remembered):
+        """A remembered map point as (x, y) relative to the arm base now, or None."""
+        p = self.get_parameter
+        if remembered is None:
+            return None
+        remembered.header.stamp = Time().to_msg()
+        try:
+            point = self.tfBuffer.transform(remembered, p('base_frame').value,
+                                            timeout=Duration(seconds=1.0))
+        except TransformException as error:
+            self.get_logger().error(f'Cannot locate the target from here: {error}')
+            return None
+        armX, armY = p('arm_base_xy').value
+        return point.point.x - armX, point.point.y - armY
+
+    def makeGoal(self, canX, canY, standoff):
+        p = self.get_parameter
         self.pendingGoal = None
         self.inReach = False
         armX, armY = p('arm_base_xy').value
-        result = standoff_goal(msg.position.x, msg.position.y, armX, armY, p('standoff').value)
+        result = standoff_goal(canX, canY, armX, armY, standoff)
         if result is None:
             self.get_logger().error('Can is on top of the arm base; ignoring detection')
             return
@@ -114,14 +181,44 @@ class ApproachCan(Node):
         self.goalPub.publish(goal)
         mapYaw = 2.0 * math.atan2(goal.pose.orientation.z, goal.pose.orientation.w)
         self.get_logger().info(
-            f'Can at arm-frame ({msg.position.x:.2f}, {msg.position.y:.2f}); goal in map: '
+            f'Can at arm-frame ({canX:.2f}, {canY:.2f}); goal in map: '
             f'x={goal.pose.position.x:.2f} y={goal.pose.position.y:.2f} '
             f'yaw={math.degrees(mapYaw):.0f} deg ({travel:.2f} m to drive)')
 
-        if p('auto_approach').value:
-            self.sendGoal()
-
     async def onApproach(self, request, response):
+        return await self.drive(response)
+
+    async def onCloseIn(self, request, response):
+        return await self.closeInOn(response, self.canMap, 'grasp_standoff', self.reachPub,
+                                    'yellow', 0.0)
+
+    async def onCloseInDest(self, request, response):
+        return await self.closeInOn(response, self.destMap, 'dest_standoff', self.destReachPub,
+                                    'green', self.destHeight)
+
+    async def closeInOn(self, response, remembered, standoff, publisher, color, height):
+        target = self.fromArm(remembered)
+        if target is None:
+            response.success, response.message = False, 'No remembered target; scan first'
+            return response
+        self.makeGoal(*target, self.get_parameter(standoff).value)
+        response = await self.drive(response)
+        if not response.success:
+            return response
+        target = self.fromArm(remembered)
+        if target is None:
+            response.success, response.message = False, 'Arrived but cannot locate the target'
+            return response
+        msg = BlockDetection()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'arm_base'
+        msg.color = color
+        msg.position.x, msg.position.y = float(target[0]), float(target[1])
+        msg.position.z = float(height)
+        publisher.publish(msg)
+        return response
+
+    async def drive(self, response):
         if self.inReach:
             self.inReach = False
             response.success, response.message = True, 'Already within reach of the can'
@@ -189,13 +286,19 @@ class ApproachCan(Node):
         self.goalHandle = handle
         handle.get_result_async().add_done_callback(self.onResult)
 
+    def finish(self, ok, message):
+        if self.arrival is not None and not self.arrival.done():
+            self.arrival.set_result((ok, message))
+
     def onResult(self, future):
         self.goalHandle = None
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info('Arrived: can should be within the arm\'s reach. Re-scan before picking.')
+            self.finish(True, 'Arrived')
         else:
             self.get_logger().error(f'Navigation ended with status {status}')
+            self.finish(False, f'Navigation ended with status {status}')
 
 
 def main():

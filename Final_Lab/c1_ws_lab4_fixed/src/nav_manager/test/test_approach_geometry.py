@@ -1,5 +1,7 @@
 import math
 
+import pytest
+
 from nav_manager.approach_geometry import standoff_goal
 
 
@@ -25,3 +27,11 @@ def test_left_of_robot_turns_left_and_arm_lands_behind_can():
 
 def test_can_on_arm_base():
     assert standoff_goal(0.0, 0.0, 0.0, 0.0, 0.2) is None
+
+
+def test_handover_point_stops_short_and_stays_in_reach():
+    from nav_manager.approach_geometry import handover_point
+    limits = ((0.31, 0.37), (0.12, 0.32))
+    assert handover_point(0.41, 0.0, 0.25, 0.05, *limits) == pytest.approx((0.36, 0.0, 0.25))
+    assert handover_point(0.60, 0.0, 0.50, 0.05, *limits) == pytest.approx((0.37, 0.0, 0.32))
+    assert handover_point(0.25, 0.0, 0.25, 0.05, *limits) is None

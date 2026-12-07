@@ -23,7 +23,7 @@ def generate_launch_description():
             manager, 'config', 'approach.yaml')),
         # Drive for real only when this is false. Leave true for the first test of a new setup.
         DeclareLaunchArgument('dry_run', default_value='false'),
-        # '', scan, approach, rescan or pick: end the mission after that stage.
+        # '', scan, pick or find_dest: end the mission after that stage.
         DeclareLaunchArgument('stop_after', default_value=''),
         # Start the mission on launch instead of waiting for the start_mission service.
         DeclareLaunchArgument('auto_start', default_value='false'),

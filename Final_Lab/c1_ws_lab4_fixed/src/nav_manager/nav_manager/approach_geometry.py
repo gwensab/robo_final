@@ -1,6 +1,21 @@
 import math
 
 
+def handover_point(px, py, pz, gap, reach_limits, height_limits):
+    """Where the gripper goes to offer the can to a glove at (px, py, pz), arm frame.
+
+    Stops `gap` short of the glove, keeping the distance and height inside what a
+    level gripper can reach. Returns (x, y, z), or None if the glove is so close
+    that even the shortest reach would push into it.
+    """
+    d = math.hypot(px, py)
+    if d < reach_limits[0]:
+        return None
+    reach = min(max(d - gap, reach_limits[0]), reach_limits[1])
+    z = min(max(pz, height_limits[0]), height_limits[1])
+    return px * reach / d, py * reach / d, z
+
+
 def standoff_goal(px, py, arm_x, arm_y, standoff):
     """Where to park so the can ends up `standoff` metres straight ahead of the arm base.
 
