@@ -39,6 +39,8 @@ def generate_launch_description():
                 'map': LaunchConfiguration('map'),
                 'params_file': LaunchConfiguration('nav_config'),
                 'use_sim_time': 'false',
+                # The camera launch leaves log_level='none' behind, which crashes Nav2.
+                'log_level': 'info',
             }.items()),
         Node(package='rviz2', executable='rviz2', output='screen',
              arguments=['-d', os.path.join(nav, 'rviz', 'nav2_default_view.rviz')],

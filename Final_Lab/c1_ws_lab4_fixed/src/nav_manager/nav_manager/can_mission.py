@@ -1,7 +1,7 @@
 """Run the can delivery: find the can, pick it up, and hand it to the green glove.
 
     1. SCAN        180 degree sweep for the yellow can              (can_finder: find_can)
-    2. PICK        drive into reach, then grasp it from the side    (close_in, pick action)
+    2. PICK        stop short, look again, drive in, grasp  (approach_can, rescan_can, close_in, pick)
     3. FIND_DEST   sweep for the green glove while holding it   (can_finder: find_destination)
     4. HANDOVER    drive to the glove and offer the can            (close_in_dest, place action)
 
@@ -89,6 +89,8 @@ class CanMission(Node):
 
         self.findCan = self.create_client(Trigger, 'find_can', callback_group=group)
         self.findDest = self.create_client(Trigger, 'find_destination', callback_group=group)
+        self.approach = self.create_client(Trigger, 'approach_can', callback_group=group)
+        self.rescanCan = self.create_client(Trigger, 'rescan_can', callback_group=group)
         self.closeIn = self.create_client(Trigger, 'close_in', callback_group=group)
         self.closeInDest = self.create_client(Trigger, 'close_in_dest', callback_group=group)
         self.placeClient = ActionClient(self, Place, 'place', callback_group=group)
@@ -195,6 +197,11 @@ class CanMission(Node):
 
         self.get_logger().info('2/4 driving to the can and picking it up')
         time.sleep(p('settle_after_scan_s').value)
+        # Stop short, look again from there, then drive the last leg on the fresh position.
+        self.call(self.approach, 'approach_can', p('approach_timeout').value)
+        self.centreArm()
+        self.scan(self.rescanCan, 'rescan_can', lambda: self.canMsg)
+        time.sleep(p('settle_after_scan_s').value)
         can = self.scan(self.closeIn, 'close_in', lambda: self.reachMsg,
                         timeout='approach_timeout', attempts=1)
         self.pick(can)
@@ -216,7 +223,7 @@ class CanMission(Node):
         self.get_logger().info('DELIVERY COMPLETE')
 
     def centreArm(self):
-        """The sweep leaves the arm turned toward the glove; face forward to drive."""
+        """A sweep leaves the arm turned toward its target; face it forward."""
         self.armPub.publish(ForwardPos(ids=[1], pulses=[500], duration=1.5))
         time.sleep(2.0)
 

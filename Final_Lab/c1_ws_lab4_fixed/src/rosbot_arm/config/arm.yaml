@@ -1,10 +1,10 @@
 ik_node:
   ros__parameters:
     # XYZ in the existing Lab 3 IK base frame (meters), then roll/pitch (degrees).
-    # Level gripper (pitch 0) for grasp, lift and carry, so the can stays upright.
-    stow_pose: [0.32, 0.0, 0.22, 0.0, 0.0]
+    # Same pitch (-25, the scan angle) for grasp, lift, carry and handover, so the can stays upright.
+    stow_pose: [0.32, 0.0, 0.22, 0.0, -25.0]
     target_roll: 0.0
-    target_pitch: 0.0
+    target_pitch: -25.0
     side_approach: 0.05
     handover_wait: 3.0   # arm holds still at the glove before opening, s
     release_wait: 1.5    # then waits for the can to be taken before moving, s
