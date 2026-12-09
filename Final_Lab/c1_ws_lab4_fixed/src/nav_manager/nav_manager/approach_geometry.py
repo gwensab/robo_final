@@ -39,3 +39,34 @@ def standoff_goal(px, py, arm_x, arm_y, standoff):
     rx = ax - (c * arm_x - s * arm_y)
     ry = ay - (s * arm_x + c * arm_y)
     return rx, ry, yaw, d - standoff
+
+
+def follow_command(x, y, standoff, tolerance=0.02, too_close=0.05, max_speed=0.10,
+                   min_speed=0.07, min_radius=0.40, max_bearing_deg=25.0,
+                   deadband_deg=2.0, lookahead=0.60):
+    """One step of the final approach: steer toward the target at a gentle, steady pace.
+
+    (x, y): target relative to the arm base, base_link axes (x ahead, y left).
+    standoff: wanted distance from the arm base to the target, metres.
+
+    Returns (status, speed, turn_rate). status is 'arrived', 'drive', or 'failed'
+    (target too far off to the side for a car-steered base to line up on).
+    Steering is pure pursuit toward the target with a long lookahead, so it curves
+    in smoothly, ignores a couple of degrees of error, and never turns tighter than
+    min_radius. The speed never drops below min_speed, so the wheels keep moving.
+    """
+    d = math.hypot(x, y)
+    bearing = math.atan2(y, x)
+    error = d - standoff
+    if abs(math.degrees(bearing)) > max_bearing_deg:
+        return 'failed', 0.0, 0.0
+    if -too_close <= error <= tolerance:
+        return 'arrived', 0.0, 0.0
+    if error < -too_close:
+        return 'drive', -min_speed, 0.0        # overshot: back straight up
+    speed = min(max_speed, max(min_speed, error))
+    if abs(math.degrees(bearing)) < deadband_deg:
+        return 'drive', speed, 0.0
+    curvature = 2.0 * math.sin(bearing) / max(d, lookahead)
+    curvature = min(max(curvature, -1.0 / min_radius), 1.0 / min_radius)
+    return 'drive', speed, speed * curvature

@@ -66,7 +66,7 @@ class CanMission(Node):
         self.declare_parameter('settle_after_scan_s', 1.0)  # let approach_can compute its goal
         # Height of the side grasp in the arm base frame: near the top of the can. Fixed,
         # because a level grasp only reaches a narrow band and the can stands on the floor.
-        self.declare_parameter('grasp_z', 0.11)
+        self.declare_parameter('grasp_z', 0.16)
 
         group = ReentrantCallbackGroup()
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,

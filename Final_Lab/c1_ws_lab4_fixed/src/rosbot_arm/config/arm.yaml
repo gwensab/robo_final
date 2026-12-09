@@ -9,8 +9,8 @@ ik_node:
     handover_wait: 3.0   # arm holds still at the glove before opening, s
     release_wait: 1.5    # then waits for the can to be taken before moving, s
     hover_offset: 0.08
-    open_pulse: 600
-    close_pulse: 300
+    open_pulse: 50     # widest
+    close_pulse: 150   # closed on the can
     move_duration: 2.0
     gripper_duration: 1.0
     position_tolerance: 20

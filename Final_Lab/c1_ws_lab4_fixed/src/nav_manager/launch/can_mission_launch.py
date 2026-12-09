@@ -15,6 +15,7 @@ def generate_launch_description():
     dry_run = ParameterValue(LaunchConfiguration('dry_run'), value_type=bool)
     auto_start = ParameterValue(LaunchConfiguration('auto_start'), value_type=bool)
     stop_after = ParameterValue(LaunchConfiguration('stop_after'), value_type=str)
+    grasp_z = ParameterValue(LaunchConfiguration('grasp_z'), value_type=float)
 
     return LaunchDescription([
         DeclareLaunchArgument('vision_config', default_value=os.path.join(
@@ -27,6 +28,8 @@ def generate_launch_description():
         DeclareLaunchArgument('stop_after', default_value=''),
         # Start the mission on launch instead of waiting for the start_mission service.
         DeclareLaunchArgument('auto_start', default_value='false'),
+        # Height of the grasp in the arm base frame, m. Raise it if the arm hits the chassis.
+        DeclareLaunchArgument('grasp_z', default_value='0.16'),
 
         Node(package='rosbot_vision', executable='can_finder', name='can_finder',
              parameters=[LaunchConfiguration('vision_config')], output='screen'),
@@ -34,6 +37,6 @@ def generate_launch_description():
              parameters=[LaunchConfiguration('approach_config'), {'dry_run': dry_run}],
              output='screen'),
         Node(package='nav_manager', executable='can_mission', name='can_mission',
-             parameters=[{'stop_after': stop_after, 'auto_start': auto_start}],
+             parameters=[{'stop_after': stop_after, 'auto_start': auto_start, 'grasp_z': grasp_z}],
              output='screen'),
     ])

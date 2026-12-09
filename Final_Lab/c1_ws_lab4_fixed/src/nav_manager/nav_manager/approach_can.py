@@ -31,7 +31,7 @@ import time
 import rclpy
 import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped transforms)
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PointStamped, PoseStamped
+from geometry_msgs.msg import PointStamped, PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -45,7 +45,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from tutorial_interfaces.msg import BlockDetection
 
-from nav_manager.approach_geometry import standoff_goal
+from nav_manager.approach_geometry import follow_command, standoff_goal
 
 
 class ApproachCan(Node):
@@ -63,11 +63,22 @@ class ApproachCan(Node):
         self.declare_parameter('auto_approach', False)
         self.declare_parameter('dry_run', False)
         self.declare_parameter('navigation_timeout', 180.0)  # service gives up and cancels, s
+        # close_in / close_in_dest: steer toward the remembered target, no Nav2 (it treats the
+        # can as an obstacle and backs away from it).
+        self.declare_parameter('odom_frame', 'odom')
+        self.declare_parameter('drive_speed', 0.10)          # m/s
+        self.declare_parameter('drive_min_speed', 0.07)      # below this the wheels stall
+        self.declare_parameter('drive_tolerance', 0.02)      # stop this close to the standoff, m
+        self.declare_parameter('drive_too_close', 0.05)      # closer than standoff-this: back up, m
+        self.declare_parameter('drive_min_radius', 0.40)     # tightest turn the base can make, m
+        self.declare_parameter('drive_max_bearing_deg', 60.0)  # more off-heading: refuse
+        self.declare_parameter('drive_timeout', 30.0)
 
         self.tfBuffer = Buffer()
         self.tfListener = TransformListener(self.tfBuffer, self, spin_thread=True)
         self.navClient = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.goalPub = self.create_publisher(PoseStamped, 'can_approach_goal', 1)
+        self.cmdPub = self.create_publisher(Twist, 'cmd_vel', 10)
 
         # transient_local to match can_finder's latched publisher
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -201,11 +212,17 @@ class ApproachCan(Node):
         if target is None:
             response.success, response.message = False, 'No remembered target; scan first'
             return response
-        self.makeGoal(*target, self.get_parameter(standoff).value)
-        response = await self.drive(response)
-        if not response.success:
+        # Track the target in the odometry frame while driving: it is smooth, whereas the map
+        # pose from AMCL can jump as it updates.
+        tracked = self.toOdom(remembered)
+        if tracked is None:
+            response.success, response.message = False, 'No odometry transform; is the base running?'
             return response
-        target = self.fromArm(remembered)
+        ok, message = await self.steerToward(tracked, self.get_parameter(standoff).value)
+        if not ok:
+            response.success, response.message = False, message
+            return response
+        target = self.fromArm(tracked)
         if target is None:
             response.success, response.message = False, 'Arrived but cannot locate the target'
             return response
@@ -216,7 +233,76 @@ class ApproachCan(Node):
         msg.position.x, msg.position.y = float(target[0]), float(target[1])
         msg.position.z = float(height)
         publisher.publish(msg)
+        response.success = True
+        response.message = (f'{message}: target {target[0]:.2f} m ahead, '
+                            f'{target[1]:+.2f} m left of the arm base')
         return response
+
+    def toOdom(self, remembered):
+        """A remembered map point re-expressed in the odometry frame, or None."""
+        remembered.header.stamp = Time().to_msg()
+        try:
+            return self.tfBuffer.transform(remembered, self.get_parameter('odom_frame').value,
+                                           timeout=Duration(seconds=1.0))
+        except TransformException as error:
+            self.get_logger().error(f'Cannot express the target in odometry: {error}')
+            return None
+
+    async def steerToward(self, tracked, standoff):
+        """Drive slowly, steering at `tracked` (an odom-frame point), until `standoff` from the arm."""
+        p = self.get_parameter
+        if p('dry_run').value:
+            return True, 'dry_run is set: not driving'
+        done = Future()
+        state = {'start': time.monotonic(), 'lost': 0, 'origin': None, 'stalled_since': None}
+
+        def tick():
+            if done.done():
+                return
+            now = time.monotonic()
+            if now - state['start'] > p('drive_timeout').value:
+                done.set_result((False, 'Final approach timed out'))
+                return
+            target = self.fromArm(tracked)
+            if target is None:
+                state['lost'] += 1
+                if state['lost'] >= 5:
+                    done.set_result((False, 'Lost track of the target (no transform)'))
+                return
+            state['lost'] = 0
+            status, speed, turn = follow_command(
+                target[0], target[1], standoff, p('drive_tolerance').value,
+                p('drive_too_close').value, p('drive_speed').value, p('drive_min_speed').value,
+                p('drive_min_radius').value, p('drive_max_bearing_deg').value)
+            if status == 'arrived':
+                done.set_result((True, 'Arrived'))
+                return
+            if status == 'failed':
+                done.set_result((False, f'Target is {math.degrees(math.atan2(target[1], target[0])):.0f}'
+                                 ' deg off to the side; move the robot and scan again'))
+                return
+            # Stall check: commanding motion but the target distance is not changing.
+            distance = math.hypot(*target)
+            if state['origin'] is None or abs(distance - state['origin']) > 0.02:
+                state['origin'], state['stalled_since'] = distance, now
+            elif now - state['stalled_since'] > 3.0:
+                done.set_result((False, 'The base is not moving; check the wheels and cmd_vel'))
+                return
+            self.get_logger().info(
+                f'target {target[0]:.2f} ahead, {target[1]:+.2f} left; speed {speed:+.2f} '
+                f'turn {turn:+.2f}', throttle_duration_sec=1.0)
+            command = Twist()
+            command.linear.x, command.angular.z = float(speed), float(turn)
+            self.cmdPub.publish(command)
+
+        timer = self.create_timer(0.1, tick)
+        try:
+            ok, message = await done
+        finally:
+            self.destroy_timer(timer)
+            self.cmdPub.publish(Twist())
+        self.get_logger().info(f'Final approach: {message}')
+        return ok, message
 
     async def drive(self, response):
         if self.inReach:
