@@ -1,7 +1,8 @@
 """Run the can delivery: find the can, pick it up, and hand it to the green glove.
 
     1. SCAN        180 degree sweep for the yellow can              (can_finder: find_can)
-    2. PICK        drive into reach, then grasp it from the side    (close_in, pick action)
+    2. PICK        centre the arm, park short, re-find the can, drive in, grasp
+                   (approach_can, rescan_can, close_in, pick action)
     3. FIND_DEST   sweep for the green glove while holding it   (can_finder: find_destination)
     4. HANDOVER    drive to the glove and offer the can            (close_in_dest, place action)
 
@@ -33,7 +34,7 @@ from tutorial_interfaces.msg import BlockDetection, ForwardPos
 
 from nav_manager.approach_geometry import handover_point
 
-STAGES = ('scan', 'pick', 'find_dest')
+STAGES = ('scan', 'approach', 'pick', 'find_dest')
 
 
 class MissionError(Exception):
@@ -54,14 +55,14 @@ class CanMission(Node):
         super().__init__('can_mission')
 
         self.declare_parameter('auto_start', False)
-        self.declare_parameter('stop_after', '')        # '', 'scan', 'pick' or 'find_dest'
+        self.declare_parameter('stop_after', '')        # '', 'scan', 'approach', 'pick' or 'find_dest'
         self.declare_parameter('scan_attempts', 2)      # tries per scan before giving up
         self.declare_parameter('scan_timeout', 90.0)    # one scan service call, s
         self.declare_parameter('approach_timeout', 240.0)
         self.declare_parameter('pick_timeout', 120.0)
         self.declare_parameter('handover_gap', 0.05)    # gripper stops this short of the glove
         # Distances and heights (arm frame, m) a level gripper can reach.
-        self.declare_parameter('handover_reach', [0.31, 0.37])
+        self.declare_parameter('handover_reach', [0.28, 0.34])
         self.declare_parameter('handover_height', [0.12, 0.32])
         self.declare_parameter('settle_after_scan_s', 1.0)  # let approach_can compute its goal
         # Height of the side grasp in the arm base frame: near the top of the can. Fixed,
@@ -89,6 +90,8 @@ class CanMission(Node):
 
         self.findCan = self.create_client(Trigger, 'find_can', callback_group=group)
         self.findDest = self.create_client(Trigger, 'find_destination', callback_group=group)
+        self.approach = self.create_client(Trigger, 'approach_can', callback_group=group)
+        self.rescanCan = self.create_client(Trigger, 'rescan_can', callback_group=group)
         self.closeIn = self.create_client(Trigger, 'close_in', callback_group=group)
         self.closeInDest = self.create_client(Trigger, 'close_in_dest', callback_group=group)
         self.placeClient = ActionClient(self, Place, 'place', callback_group=group)
@@ -193,8 +196,17 @@ class CanMission(Node):
         if self.stopHere('scan'):
             return
 
-        self.get_logger().info('2/4 driving to the can and picking it up')
+        self.get_logger().info('2/4 centring the arm and parking short of the can')
+        self.centreArm()
         time.sleep(p('settle_after_scan_s').value)
+        self.call(self.approach, 'approach_can', p('approach_timeout').value)
+        self.get_logger().info('finding the can again with the camera')
+        can = self.scan(self.rescanCan, 'rescan_can', lambda: self.canMsg)
+        self.get_logger().info(f'CAN RE-FOUND: {relative(can)}')
+        if self.stopHere('approach'):
+            return
+        time.sleep(p('settle_after_scan_s').value)
+        self.get_logger().info('driving the last leg and picking it up')
         can = self.scan(self.closeIn, 'close_in', lambda: self.reachMsg,
                         timeout='approach_timeout', attempts=1)
         self.pick(can)
@@ -216,7 +228,7 @@ class CanMission(Node):
         self.get_logger().info('DELIVERY COMPLETE')
 
     def centreArm(self):
-        """The sweep leaves the arm turned toward the glove; face forward to drive."""
+        """A sweep leaves the arm turned toward its target; face it forward to drive."""
         self.armPub.publish(ForwardPos(ids=[1], pulses=[500], duration=1.5))
         time.sleep(2.0)
 

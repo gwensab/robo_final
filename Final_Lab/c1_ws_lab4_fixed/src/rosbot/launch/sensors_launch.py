@@ -26,7 +26,7 @@ def generate_launch_description():
         parameters=[
         {'frame_id': 'lidar_frame'},
         {'serial_baudrate': 115200},
-        {'serial_port' : '/dev/ttyCH341USB0'}
+        {'serial_port' : '/dev/ttyCH341USB1'}
         ],
         # Don't edit the remapping.
         # It is needed for the lidar filter included below.

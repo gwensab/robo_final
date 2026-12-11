@@ -26,5 +26,6 @@ can_finder:
     carry_cam_translation: [0.352, 0.0, 0.319]   # estimate; MEASURE
     carry_cam_pitch_down_deg: 25.0
     can_half_height: 0.06
+    rescan_half_width_deg: 60.0   # after parking, look this far either side of straight ahead
     dest_min_area: 800         # green glove, pixels
     dest_half_height: 0.0      # add to the depth-read height; 0 = aim at what the camera sees

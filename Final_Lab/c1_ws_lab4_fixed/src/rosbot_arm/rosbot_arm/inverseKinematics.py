@@ -5,7 +5,9 @@ l0 = 0.05 + 0.0654868 + 0.0338648 + 0.0772047
 l1 = 0.130
 l2 = 0.130
 l3 = 0.055
-tool_link = 0.117
+# Wrist (link5) to the middle of the finger pads, from the jetrover URDF (the fingertip is 0.117).
+# The IK target is where the pads close, i.e. the can centre.
+tool_link = 0.0866
 
 
 def solveIK(x, y, z, roll, pitch, vert):

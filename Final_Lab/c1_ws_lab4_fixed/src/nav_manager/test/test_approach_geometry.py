@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from nav_manager.approach_geometry import follow_command, standoff_goal
+from nav_manager.approach_geometry import follow_command, standoff_goal, turn_command
 
 
 def test_straight_ahead_no_offset():
@@ -75,3 +75,44 @@ def test_follow_backs_up_straight_when_too_close():
 
 def test_follow_refuses_when_far_off_heading():
     assert follow_command(0.3, 0.5, 0.32)[0] == 'failed'
+
+
+def turn_sim(distance, bearing_deg, dt=0.05):
+    """Unicycle car running turn_command; returns (status, moves, closest_to_target, farthest_from_start)."""
+    b = math.radians(bearing_deg)
+    tx, ty = distance * math.cos(b), distance * math.sin(b)
+    x = y = th = 0.0
+    direction, travelled, segments = 1, 0.0, 1
+    closest, farthest = 1e9, 0.0
+    for _ in range(2000):
+        dx, dy = tx - x, ty - y
+        c, s = math.cos(th), math.sin(th)
+        rx, ry = c * dx + s * dy, -s * dx + c * dy
+        closest = min(closest, math.hypot(rx, ry))
+        farthest = max(farthest, math.hypot(x, y))
+        status, direction, travelled, segments, v, w = turn_command(
+            math.atan2(ry, rx), direction, travelled, segments)
+        if status != 'turn':
+            return status, segments, closest, farthest
+        x, y, th = x + v * c * dt, y + v * s * dt, th + w * dt
+        travelled += abs(v) * dt
+    return 'timeout', segments, closest, farthest
+
+
+@pytest.mark.parametrize('bearing', [-40, -60, -90, -120, -150, 45, 100, 170])
+def test_three_point_turn_lines_up_with_room_to_spare(bearing):
+    status, moves, closest, farthest = turn_sim(0.8, bearing)
+    assert status == 'aligned'
+    assert moves <= 5
+    assert closest > 0.5          # never gets near the can
+    assert farthest < 0.45        # stays within a small patch of floor
+
+
+def test_turn_command_keeps_turning_the_same_way_in_reverse():
+    _, _, _, _, v_fwd, w_fwd = turn_command(-1.0, 1, 0.0, 1)
+    _, _, _, _, v_rev, w_rev = turn_command(-1.0, -1, 0.0, 1)
+    assert v_fwd > 0 > v_rev and w_fwd == w_rev < 0
+
+
+def test_turn_command_gives_up_after_too_many_moves():
+    assert turn_command(1.0, 1, 0.31, 6)[0] == 'failed'

@@ -70,3 +70,27 @@ def follow_command(x, y, standoff, tolerance=0.02, too_close=0.05, max_speed=0.1
     curvature = 2.0 * math.sin(bearing) / max(d, lookahead)
     curvature = min(max(curvature, -1.0 / min_radius), 1.0 / min_radius)
     return 'drive', speed, speed * curvature
+
+
+def turn_command(bearing, direction, travelled, segments, speed=0.08, min_radius=0.40,
+                 segment=0.30, align_deg=15.0, max_segments=6):
+    """One step of a three-point (K) turn that points the base at a target.
+
+    bearing: direction of the target from the heading, radians (+ is left).
+    direction: +1 driving forward, -1 reversing. travelled: metres driven in this
+    segment. segments: segments started so far.
+
+    Steering stays toward the target's side in both directions, so the heading keeps
+    turning the same way while the base rocks forward and back about `segment` metres.
+    Returns (status, direction, travelled, segments, speed, turn_rate); status is
+    'aligned' (done), 'turn' (keep going; if direction changed, pause before moving)
+    or 'failed' (too many segments).
+    """
+    if abs(math.degrees(bearing)) <= align_deg:
+        return 'aligned', direction, travelled, segments, 0.0, 0.0
+    if travelled >= segment:
+        direction, travelled, segments = -direction, 0.0, segments + 1
+    if segments > max_segments:
+        return 'failed', direction, travelled, segments, 0.0, 0.0
+    turn = math.copysign(speed / min_radius, bearing)
+    return 'turn', direction, travelled, segments, direction * speed, turn

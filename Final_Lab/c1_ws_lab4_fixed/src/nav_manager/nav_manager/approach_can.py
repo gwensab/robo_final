@@ -45,7 +45,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from tutorial_interfaces.msg import BlockDetection
 
-from nav_manager.approach_geometry import follow_command, standoff_goal
+from nav_manager.approach_geometry import follow_command, standoff_goal, turn_command
 
 
 class ApproachCan(Node):
@@ -54,8 +54,8 @@ class ApproachCan(Node):
 
         self.declare_parameter('arm_base_xy', [0.0, 0.0])    # MEASURE: arm base in base_link, m
         self.declare_parameter('standoff', 0.75)             # arm base -> can for the re-scan, m
-        self.declare_parameter('grasp_standoff', 0.32)       # arm base -> can for the pick, m
-        self.declare_parameter('dest_standoff', 0.41)        # arm base -> glove for the handover, m
+        self.declare_parameter('grasp_standoff', 0.34)       # arm base -> can for the pick, m
+        self.declare_parameter('dest_standoff', 0.38)        # arm base -> glove for the handover, m
         self.declare_parameter('min_travel', 0.03)           # closer than this: don't bother driving
         self.declare_parameter('max_age', 30.0)              # ignore detections older than this, s
         self.declare_parameter('base_frame', 'base_link')
@@ -73,6 +73,22 @@ class ApproachCan(Node):
         self.declare_parameter('drive_min_radius', 0.40)     # tightest turn the base can make, m
         self.declare_parameter('drive_max_bearing_deg', 60.0)  # more off-heading: refuse
         self.declare_parameter('drive_timeout', 30.0)
+        # Three-point turn: when the target is further off than turn_trigger_deg, rock forward
+        # and back (steering toward it) until it is within turn_align_deg, then drive in.
+        self.declare_parameter('turn_enabled', True)
+        self.declare_parameter('turn_trigger_deg', 35.0)
+        self.declare_parameter('turn_align_deg', 15.0)
+        self.declare_parameter('turn_min_range', 0.65)       # needs room: not used closer than this, m
+        self.declare_parameter('turn_segment', 0.30)         # length of each forward or reverse move, m
+        self.declare_parameter('turn_speed', 0.08)           # m/s
+        # Hard lock for the turn. The Ackermann driver's real limit is 0.216 m / tan(30 deg) = 0.374 m.
+        self.declare_parameter('turn_radius', 0.38)
+        # Multiplies the commanded turn rate while going forward (+1) / reversing (-1 key).
+        # The turn also measures its own heading change and flips a sign that turns the wrong way.
+        self.declare_parameter('turn_forward_steer', 1.0)
+        self.declare_parameter('turn_reverse_steer', 1.0)
+        self.declare_parameter('turn_max_segments', 6)
+        self.declare_parameter('turn_timeout', 60.0)
 
         self.tfBuffer = Buffer()
         self.tfListener = TransformListener(self.tfBuffer, self, spin_thread=True)
@@ -197,7 +213,7 @@ class ApproachCan(Node):
             f'yaw={math.degrees(mapYaw):.0f} deg ({travel:.2f} m to drive)')
 
     async def onApproach(self, request, response):
-        return await self.drive(response)
+        return await self.closeInOn(response, self.canMap, 'standoff', None, '', 0.0)
 
     async def onCloseIn(self, request, response):
         return await self.closeInOn(response, self.canMap, 'grasp_standoff', self.reachPub,
@@ -218,7 +234,16 @@ class ApproachCan(Node):
         if tracked is None:
             response.success, response.message = False, 'No odometry transform; is the base running?'
             return response
-        ok, message = await self.steerToward(tracked, self.get_parameter(standoff).value)
+        p = self.get_parameter
+        if p('turn_enabled').value and not p('dry_run').value:
+            now = self.fromArm(tracked)
+            if (now is not None and math.hypot(*now) >= p('turn_min_range').value
+                    and abs(math.degrees(math.atan2(now[1], now[0]))) > p('turn_trigger_deg').value):
+                ok, message = await self.turnToward(tracked)
+                if not ok:
+                    response.success, response.message = False, message
+                    return response
+        ok, message = await self.steerToward(tracked, p(standoff).value)
         if not ok:
             response.success, response.message = False, message
             return response
@@ -226,13 +251,14 @@ class ApproachCan(Node):
         if target is None:
             response.success, response.message = False, 'Arrived but cannot locate the target'
             return response
-        msg = BlockDetection()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'arm_base'
-        msg.color = color
-        msg.position.x, msg.position.y = float(target[0]), float(target[1])
-        msg.position.z = float(height)
-        publisher.publish(msg)
+        if publisher is not None:
+            msg = BlockDetection()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = 'arm_base'
+            msg.color = color
+            msg.position.x, msg.position.y = float(target[0]), float(target[1])
+            msg.position.z = float(height)
+            publisher.publish(msg)
         response.success = True
         response.message = (f'{message}: target {target[0]:.2f} m ahead, '
                             f'{target[1]:+.2f} m left of the arm base')
@@ -247,6 +273,112 @@ class ApproachCan(Node):
         except TransformException as error:
             self.get_logger().error(f'Cannot express the target in odometry: {error}')
             return None
+
+    def odomXY(self):
+        p = self.get_parameter
+        try:
+            t = self.tfBuffer.lookup_transform(p('odom_frame').value, p('base_frame').value, Time())
+        except TransformException:
+            return None
+        return t.transform.translation.x, t.transform.translation.y
+
+    def odomYaw(self):
+        p = self.get_parameter
+        try:
+            t = self.tfBuffer.lookup_transform(p('odom_frame').value, p('base_frame').value, Time())
+        except TransformException:
+            return None
+        q = t.transform.rotation
+        return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+    async def turnToward(self, tracked):
+        """Three-point turn until `tracked` (an odom-frame point) is nearly straight ahead."""
+        p = self.get_parameter
+        done = Future()
+        state = {'start': time.monotonic(), 'lost': 0, 'last': self.odomXY(), 'total': 0.0,
+                 'direction': 1, 'travelled': 0.0, 'segments': 1, 'pause': 0.0,
+                 'yaw': self.odomYaw(), 'leg_yaw': 0.0, 'want': 0.0,
+                 'steer': {1: float(p('turn_forward_steer').value),
+                           -1: float(p('turn_reverse_steer').value)}}
+        self.get_logger().info('Target is well off to the side: starting a three-point turn')
+
+        def tick():
+            if done.done():
+                return
+            now = time.monotonic()
+            if now - state['start'] > p('turn_timeout').value:
+                done.set_result((False, 'Three-point turn timed out'))
+                return
+            target = self.fromArm(tracked)
+            xy = self.odomXY()
+            if target is None or xy is None or state['last'] is None:
+                state['lost'] += 1
+                state['last'] = xy or state['last']
+                if state['lost'] >= 10:
+                    done.set_result((False, 'Lost track of the target (no transform)'))
+                return
+            state['lost'] = 0
+            step = math.hypot(xy[0] - state['last'][0], xy[1] - state['last'][1])
+            state['last'] = xy
+            state['travelled'] += step
+            state['total'] += step
+            yaw = self.odomYaw()
+            if yaw is not None and state['yaw'] is not None:
+                delta = math.atan2(math.sin(yaw - state['yaw']), math.cos(yaw - state['yaw']))
+                state['leg_yaw'] += delta
+            state['yaw'] = yaw
+            if now < state['pause']:
+                self.cmdPub.publish(Twist())
+                return
+            if now - state['start'] > 4.0 and state['total'] < 0.03:
+                done.set_result((False, 'The base is not moving; check the wheels and cmd_vel'))
+                return
+            bearing = math.atan2(target[1], target[0])
+            if state['want'] == 0.0:
+                state['want'] = math.copysign(1.0, bearing)
+            # The heading must turn toward the target on every leg. If this leg is turning the
+            # other way, the driver reads this direction's steering the opposite way: flip it.
+            if (state['travelled'] > 0.10 and state['leg_yaw'] * state['want'] < -math.radians(4)
+                    and state['travelled'] < p('turn_segment').value):
+                state['steer'][state['direction']] *= -1.0
+                state['leg_yaw'] = 0.0
+                self.get_logger().warn(
+                    f'{"forward" if state["direction"] > 0 else "reverse"} leg turned away from '
+                    f'the target; flipping its steering sign. Set turn_'
+                    f'{"forward" if state["direction"] > 0 else "reverse"}_steer: '
+                    f'{state["steer"][state["direction"]]:+.0f} to keep this.')
+            status, direction, travelled, segments, speed, turn = turn_command(
+                bearing, state['direction'], state['travelled'],
+                state['segments'], p('turn_speed').value, p('turn_radius').value,
+                p('turn_segment').value, p('turn_align_deg').value, p('turn_max_segments').value)
+            if status == 'aligned':
+                done.set_result((True, 'Aligned'))
+                return
+            if status == 'failed':
+                done.set_result((False, 'Could not line up within the allowed three-point-turn moves'))
+                return
+            if direction != state['direction']:
+                self.get_logger().info(f'turn move {segments}: '
+                                       f'{"forward" if direction > 0 else "reverse"}')
+                self.get_logger().info(f'  previous leg turned the heading '
+                                       f'{math.degrees(state["leg_yaw"]):+.0f} deg')
+                state.update(direction=direction, travelled=travelled, segments=segments,
+                             pause=now + 0.6, leg_yaw=0.0)
+                self.cmdPub.publish(Twist())
+                return
+            command = Twist()
+            command.linear.x = float(speed)
+            command.angular.z = float(turn * state['steer'][direction])
+            self.cmdPub.publish(command)
+
+        timer = self.create_timer(0.1, tick)
+        try:
+            ok, message = await done
+        finally:
+            self.destroy_timer(timer)
+            self.cmdPub.publish(Twist())
+        self.get_logger().info(f'Three-point turn: {message}')
+        return ok, message
 
     async def steerToward(self, tracked, standoff):
         """Drive slowly, steering at `tracked` (an odom-frame point), until `standoff` from the arm."""

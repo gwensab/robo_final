@@ -1,13 +1,15 @@
 approach_can:
   ros__parameters:
-    # MEASURE: where the arm's joint-1 axis sits in base_link (x forward, y left), metres.
-    arm_base_xy: [0.0, 0.0]
-    # Goal previewed after a scan (and used by the approach_can service, not by the mission).
-    standoff: 0.75
-    # Where the mission parks (close_in): level side grasp reaches about 0.31-0.35 m at grasp_z 0.11.
-    grasp_standoff: 0.5
+    # Where the arm's joint-1 axis sits in base_link (x forward, y left), metres: 0.0251 m ahead
+    # of base_link in the jetrover URDF (connect.urdf.xacro). Re-measure on the robot.
+    arm_base_xy: [0.025, 0.0]
+    # First stop (approach_can service): arm base to can, where the camera re-finds the can.
+    standoff: 0.50
+    # Final stop (close_in), where the pick runs: the -25 deg grasp at grasp_z 0.16 reaches
+    # 0.26-0.385 m (pad-centre target, tools/fk_check.py);
+    grasp_standoff: 0.4
     # Where it parks for the handover, measured from the arm base to the glove.
-    dest_standoff: 0.41
+    dest_standoff: 0.38
     min_travel: 0.03
     max_age: 30.0
     auto_approach: false  # the mission node calls the approach_can service when it is ready
